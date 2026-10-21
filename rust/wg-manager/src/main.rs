@@ -99,45 +99,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // トラフィック記録バックグラウンドタスク（5分ごと）
     tokio::spawn(traffic_recording_task(state.clone()));
 
-    // 起動時に全 ACL を nftables へリストア
+    // 起動時に DB の全アクティブピアと ACL を wg-worker 経由で再適用
+    // （wg-worker / OS 再起動でカーネル側の peer 設定・nftables は失われるが、DB には残るため）
+    // 起動時は wg0 に手動で追加されたピアを消さないよう prune しない
     {
         let s = state.clone();
+        let settings = settings.clone();
         tokio::task::spawn_blocking(move || {
-            let settings = tokio::runtime::Handle::current()
-                .block_on(s.settings.read())
-                .clone();
             if settings.paths.wg_worker_socket.trim().is_empty() {
                 return;
             }
-            let peers = match s.db.list_peers() {
-                Ok(p) => p,
-                Err(e) => { tracing::warn!("ACL リストア: ピア一覧取得失敗: {}", e); return; }
-            };
-            let mut entries = Vec::new();
-            for peer in &peers {
-                let rules = match s.db.list_acl_rules(peer.id) {
-                    Ok(r) => r,
-                    Err(_) => continue,
-                };
-                if rules.is_empty() { continue; }
-                entries.push(wg_common::worker_protocol::PeerAclEntry {
-                    peer_ip: peer.allocated_ip.clone(),
-                    rules: rules.into_iter().map(|r| wg_common::worker_protocol::AclRule {
-                        action: r.action,
-                        target_cidr: r.target_cidr,
-                        protocol: r.protocol,
-                        port_range: r.port_range,
-                        priority: r.priority,
-                        description: r.description,
-                    }).collect(),
-                });
+            match resync_peers_to_wg(&settings, &s.db, false) {
+                Ok(r) if r.errors.is_empty() => tracing::info!("起動時ピアリストア完了 ({} 件)", r.applied),
+                Ok(r) => tracing::warn!("起動時ピアリストアで一部失敗しました: {:?}", r.errors),
+                Err(e) => tracing::warn!("起動時ピアリストア失敗: {}", e),
             }
-            if !entries.is_empty() {
-                if let Err(e) = wg_client::reload_all_acl(&settings, &entries) {
-                    tracing::warn!("起動時 ACL リストア失敗: {}", e);
-                } else {
-                    tracing::info!("起動時 ACL リストア完了 ({} ピア)", entries.len());
-                }
+            match reload_acl_from_db(&settings, &s.db, false) {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("起動時 ACL リストア完了 ({} ピア)", n),
+                Err(e) => tracing::warn!("起動時 ACL リストア失敗: {}", e),
             }
         });
     }
@@ -1152,7 +1132,137 @@ async fn api_backup_restore(
     if let Err(e) = tokio::fs::rename(&tmp_path, &db_path).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, format!("DB 置換失敗: {}", e)).into_response();
     }
-    Json(json!({ "ok": true, "message": "リストアが完了しました。ページを再読み込みしてください。" })).into_response()
+
+    // DB を置き換えただけでは wg0 / nftables は復元前の状態のままなので、
+    // 復元後の DB を正として再同期する（DB 上で無効・削除されたピアは wg0 から除去）
+    let settings = state.settings.read().await.clone();
+    if settings.paths.wg_worker_socket.trim().is_empty() {
+        return Json(json!({
+            "ok": true,
+            "message": "リストアが完了しました。wg-worker 未設定のため wg0 への再同期は行っていません。サービスを再起動してください。"
+        })).into_response();
+    }
+    let s = state.clone();
+    let synced = tokio::task::spawn_blocking(move || {
+        let peers = resync_peers_to_wg(&settings, &s.db, true);
+        let acl = reload_acl_from_db(&settings, &s.db, true);
+        (peers, acl)
+    })
+    .await;
+
+    let mut warnings: Vec<String> = Vec::new();
+    let (applied, removed) = match synced {
+        Ok((peers, acl)) => {
+            if let Err(e) = acl {
+                warnings.push(format!("ACL 再適用失敗: {}", e));
+            }
+            match peers {
+                Ok(r) => {
+                    warnings.extend(r.errors);
+                    (r.applied, r.removed)
+                }
+                Err(e) => {
+                    warnings.push(format!("ピア再同期失敗: {}", e));
+                    (0, 0)
+                }
+            }
+        }
+        Err(e) => {
+            warnings.push(format!("再同期タスク異常終了: {}", e));
+            (0, 0)
+        }
+    };
+
+    if warnings.is_empty() {
+        tracing::info!("リストア後の再同期完了 (適用 {} 件 / 除去 {} 件)", applied, removed);
+        Json(json!({
+            "ok": true,
+            "message": format!(
+                "リストアが完了しました。ピアを wg0 へ再同期しました（適用 {} 件 / 除去 {} 件）。",
+                applied, removed
+            )
+        })).into_response()
+    } else {
+        tracing::warn!("リストア後の再同期で一部失敗しました: {:?}", warnings);
+        Json(json!({
+            "ok": true,
+            "message": format!(
+                "リストアは完了しましたが、wg0 への再同期で一部失敗しました（適用 {} 件 / 除去 {} 件）: {}",
+                applied, removed, warnings.join(" / ")
+            )
+        })).into_response()
+    }
+}
+
+struct ResyncReport {
+    applied: usize,
+    removed: usize,
+    errors: Vec<String>,
+}
+
+/// DB のアクティブピアを wg-worker 経由で wg0 へ適用する（ブロッキング）。
+/// `prune` が true の場合、wg0 上に存在するが DB 上アクティブでないピアを除去する。
+fn resync_peers_to_wg(settings: &Settings, db: &db::Database, prune: bool) -> Result<ResyncReport, String> {
+    let peers = db.list_peers()?;
+    let mut report = ResyncReport { applied: 0, removed: 0, errors: Vec::new() };
+
+    if prune {
+        let active: std::collections::HashSet<&str> = peers
+            .iter()
+            .filter(|p| p.is_active)
+            .map(|p| p.public_key.as_str())
+            .collect();
+        match wg_client::get_peer_stats(settings) {
+            Ok(live) => {
+                for stat in live.iter().filter(|st| !active.contains(st.public_key.as_str())) {
+                    match wg_client::peer_remove(settings, &stat.public_key) {
+                        Ok(()) => report.removed += 1,
+                        Err(e) => report.errors.push(format!("remove {}: {}", stat.public_key, e)),
+                    }
+                }
+            }
+            Err(e) => report.errors.push(format!("wg0 ピア一覧取得失敗（除去をスキップ）: {}", e)),
+        }
+    }
+
+    for peer in peers.iter().filter(|p| p.is_active) {
+        let allowed = vec![format!("{}/32", peer.allocated_ip)];
+        match wg_client::peer_set(settings, &peer.public_key, &allowed, peer.pre_shared_key.as_deref()) {
+            Ok(()) => report.applied += 1,
+            Err(e) => report.errors.push(format!("peer={}: {}", peer.name, e)),
+        }
+    }
+    Ok(report)
+}
+
+/// DB の全 ACL を nftables へ再適用する（ブロッキング）。適用したピア数を返す。
+/// `force` が true の場合、ルールが 0 件でも reload して既存ルールを消去する。
+fn reload_acl_from_db(settings: &Settings, db: &db::Database, force: bool) -> Result<usize, String> {
+    let peers = db.list_peers()?;
+    let mut entries = Vec::new();
+    for peer in &peers {
+        let rules = match db.list_acl_rules(peer.id) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if rules.is_empty() { continue; }
+        entries.push(wg_common::worker_protocol::PeerAclEntry {
+            peer_ip: peer.allocated_ip.clone(),
+            rules: rules.into_iter().map(|r| wg_common::worker_protocol::AclRule {
+                action: r.action,
+                target_cidr: r.target_cidr,
+                protocol: r.protocol,
+                port_range: r.port_range,
+                priority: r.priority,
+                description: r.description,
+            }).collect(),
+        });
+    }
+    if entries.is_empty() && !force {
+        return Ok(0);
+    }
+    wg_client::reload_all_acl(settings, &entries)?;
+    Ok(entries.len())
 }
 
 async fn traffic_recording_task(state: Arc<AppState>) {
