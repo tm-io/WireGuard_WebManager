@@ -258,7 +258,9 @@ fn ensure_wgwm_table() -> Result<(), String> {
 }
 
 /// ルール 1 件分の nft add ルール文字列を生成
-fn build_nft_rule(peer_ip: &str, rule: &AclRule) -> String {
+/// 値をそのまま nft の構文へ埋め込むため、検証を通らないルールは組み立てない
+fn build_nft_rule(peer_ip: &str, rule: &AclRule) -> Result<String, String> {
+    wg_common::worker_protocol::validate_acl_rule(peer_ip, rule)?;
     let verdict = match rule.action.as_str() {
         "allow" => "accept",
         _       => "drop",
@@ -289,14 +291,28 @@ fn build_nft_rule(peer_ip: &str, rule: &AclRule) -> String {
         format!("wgwm: {} {} {} ({})", peer_ip, rule.action, rule.target_cidr, rule.description)
     };
     // comment はダブルクォートで囲む
-    format!(
-        "ip saddr {} ip daddr {} {}{}comment \"{}\"",
+    Ok(format!(
+        "ip saddr {} ip daddr {} {}{} comment \"{}\"",
         peer_ip, rule.target_cidr, proto_expr, verdict, desc
-    )
+    ))
 }
 
 /// 指定ピアの ACL ルールをすべて削除し、新しいルールを適用する（冪等）
 fn apply_peer_acl(peer_ip: &str, rules: &[AclRule]) -> Value {
+    // 既存ルールを消す前に全件検証し、不正なルールが 1 件でもあれば何も変更しない
+    if peer_ip.parse::<std::net::Ipv4Addr>().is_err() {
+        return serde_json::json!({ "ok": false, "error": format!("peer_ip が不正です: {}", peer_ip) });
+    }
+    let mut sorted_rules = rules.to_vec();
+    sorted_rules.sort_by_key(|r| r.priority);
+    let rule_exprs: Vec<String> = match sorted_rules.iter().map(|r| build_nft_rule(peer_ip, r)).collect() {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("nftables: 不正な ACL ルールを拒否しました (peer={}): {}", peer_ip, e);
+            return serde_json::json!({ "ok": false, "error": e });
+        }
+    };
+
     if let Err(e) = ensure_wgwm_table() {
         return serde_json::json!({ "ok": false, "error": e });
     }
@@ -309,7 +325,8 @@ fn apply_peer_acl(peer_ip: &str, rules: &[AclRule]) -> Value {
     };
 
     // "wgwm: <peer_ip> " を含む行の handle を収集して削除
-    let search = format!("wgwm: {}", peer_ip);
+    // 末尾の空白まで含めて照合し、10.0.0.2 で 10.0.0.20〜29 のルールを巻き込まないようにする
+    let search = format!("wgwm: {} ", peer_ip);
     let mut handles_to_delete: Vec<String> = Vec::new();
     for line in chain_dump.lines() {
         if line.contains(&search) {
@@ -329,12 +346,8 @@ fn apply_peer_acl(peer_ip: &str, rules: &[AclRule]) -> Value {
     }
 
     // 新しいルールを priority 順（昇順）に追加
-    let mut sorted_rules = rules.to_vec();
-    sorted_rules.sort_by_key(|r| r.priority);
-
-    for rule in &sorted_rules {
-        let rule_expr = build_nft_rule(peer_ip, rule);
-        if let Err(e) = run_nft(&["add", "rule", "inet", "wgwm", "forward", &rule_expr]) {
+    for rule_expr in &rule_exprs {
+        if let Err(e) = run_nft(&["add", "rule", "inet", "wgwm", "forward", rule_expr]) {
             tracing::error!("nftables: ルール追加失敗 (peer={}): {} — {}", peer_ip, rule_expr, e);
             return serde_json::json!({ "ok": false, "error": format!("ルール追加失敗: {}", e) });
         }
@@ -367,7 +380,13 @@ fn reload_all_acl(peers: &[PeerAclEntry]) -> Value {
         let mut sorted = entry.rules.clone();
         sorted.sort_by_key(|r| r.priority);
         for rule in &sorted {
-            let rule_expr = build_nft_rule(&entry.peer_ip, rule);
+            let rule_expr = match build_nft_rule(&entry.peer_ip, rule) {
+                Ok(s) => s,
+                Err(e) => {
+                    errors.push(format!("peer={} 不正なルールをスキップ: {}", entry.peer_ip, e));
+                    continue;
+                }
+            };
             if let Err(e) = run_nft(&["add", "rule", "inet", "wgwm", "forward", &rule_expr]) {
                 errors.push(format!("peer={} rule={}: {}", entry.peer_ip, rule_expr, e));
             }
@@ -572,14 +591,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
         };
-        let mut buf = Vec::new();
-        let mut one = [0u8; 1];
-        while stream.read(&mut one)? == 1 {
-            buf.push(one[0]);
-            if one[0] == b'\n' {
-                break;
+        // 1 接続ずつ直列に処理するため、応答しないクライアントが他のリクエストを
+        // 塞がないよう読み書きにタイムアウトを設ける
+        let _ = stream.set_read_timeout(Some(REQUEST_READ_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(RESPONSE_WRITE_TIMEOUT));
+        let buf = match read_request_line(&mut stream) {
+            Ok(b) => b,
+            Err(e) => {
+                // 切断・タイムアウト・サイズ超過はこの接続だけを捨てて待ち受けを続ける
+                tracing::warn!("リクエスト受信エラー（接続を破棄します）: {}", e);
+                continue;
             }
-        }
+        };
         let line = String::from_utf8_lossy(&buf).trim().to_string();
         let response = if line.is_empty() {
             tracing::debug!("空リクエストを受信しました");
@@ -595,6 +618,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = stream.write_all(out.as_bytes());
     }
     Ok(())
+}
+
+const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const RESPONSE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// 1 リクエスト（JSON 1 行）の上限。ACL 一括再適用でも十分収まる大きさ
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+/// 改行までを 1 リクエストとして読む。上限超過・タイムアウト・切断は Err
+fn read_request_line<R: Read>(stream: &mut R) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        if let Some(pos) = chunk[..n].iter().position(|&b| b == b'\n') {
+            buf.extend_from_slice(&chunk[..pos]);
+            return Ok(buf);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > MAX_REQUEST_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("リクエストが上限 {} バイトを超えました", MAX_REQUEST_BYTES),
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 改行までを1リクエストとして読む() {
+        let mut r = std::io::Cursor::new(b"{\"cmd\":\"get_peer_stats\"}\n{\"cmd\":\"x\"}\n".to_vec());
+        assert_eq!(read_request_line(&mut r).unwrap(), b"{\"cmd\":\"get_peer_stats\"}");
+    }
+
+    #[test]
+    fn 上限を超えるリクエストはエラー() {
+        let mut r = std::io::Cursor::new(vec![b'a'; MAX_REQUEST_BYTES + 8192]);
+        assert!(read_request_line(&mut r).is_err());
+    }
+
+    #[test]
+    fn 不正なルールはnft文字列を組み立てない() {
+        let rule = AclRule {
+            action: "deny".into(),
+            target_cidr: "192.168.0.0/24".into(),
+            protocol: "any".into(),
+            port_range: String::new(),
+            priority: 100,
+            description: "x\"; flush ruleset; #".into(),
+        };
+        assert!(build_nft_rule("10.0.0.2", &rule).is_err());
+        let ok = AclRule { description: "LAN".into(), ..rule };
+        assert_eq!(
+            build_nft_rule("10.0.0.2", &ok).unwrap(),
+            "ip saddr 10.0.0.2 ip daddr 192.168.0.0/24 drop comment \"wgwm: 10.0.0.2 deny 192.168.0.0/24 (LAN)\""
+        );
+    }
 }
 
 use std::io::{Read, Write};

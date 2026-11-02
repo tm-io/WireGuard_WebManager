@@ -28,7 +28,12 @@ struct AppState {
     settings: RwLock<Settings>,
     db: db::Database,
     templates: Environment<'static>,
+    /// ログイン中セッション（トークン → 有効期限）。プロセス再起動で全セッション失効する
+    sessions: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
+
+const SESSION_COOKIE: &str = "wgwm_session";
+const SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -64,6 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         settings: RwLock::new(settings.clone()),
         db: database,
         templates: templates::build_env(),
+        sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
     });
 
     let api = AxumRouter::new()
@@ -176,7 +182,7 @@ async fn redirect_login() -> axum::response::Redirect {
 }
 
 async fn login_page(State(state): State<Arc<AppState>>, jar: CookieJar) -> impl IntoResponse {
-    if is_logged_in(&jar) {
+    if is_logged_in(&state, &jar) {
         return axum::response::Redirect::to("/dashboard").into_response();
     }
     match templates::render_login(&state.templates, None) {
@@ -197,13 +203,18 @@ async fn login_post(
     Form(form): Form<LoginForm>,
 ) -> impl IntoResponse {
     let settings = state.settings.read().await;
-    let ok = form.username == settings.app.auth_username && form.password == settings.app.auth_password;
+    // ユーザー名・パスワードとも必ず両方比較し、どちらで不一致かを処理時間から推測されにくくする
+    let user_ok = constant_time_eq(form.username.as_bytes(), settings.app.auth_username.as_bytes());
+    let pass_ok = constant_time_eq(form.password.as_bytes(), settings.app.auth_password.as_bytes());
+    let ok = user_ok & pass_ok;
 
     if ok {
-        let mut cookie = Cookie::new("wgwm_session", "authenticated");
+        let token = create_session(&state);
+        let mut cookie = Cookie::new(SESSION_COOKIE, token);
         cookie.set_http_only(true);
         cookie.set_same_site(SameSite::Lax);
         cookie.set_path("/");
+        // ブラウザ側はセッション Cookie（閉じると破棄）。有効期限はサーバー側の SESSION_TTL で管理する
         // https の場合は Secure を有効にしたい（ここでは環境依存なので未設定）
 
         let jar = jar.add(cookie);
@@ -218,7 +229,7 @@ async fn login_post(
 }
 
 async fn dashboard_page(State(state): State<Arc<AppState>>, jar: CookieJar) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return axum::response::Redirect::to("/login").into_response();
     }
     match templates::render_dashboard(&state.templates) {
@@ -227,19 +238,54 @@ async fn dashboard_page(State(state): State<Arc<AppState>>, jar: CookieJar) -> i
     }
 }
 
-fn is_logged_in(jar: &CookieJar) -> bool {
-    jar.get("wgwm_session")
-        .map(|c| c.value() == "authenticated")
+/// 推測不能なセッショントークン（UUID v4 = OS 乱数 2 個分、計 244 ビット）を発行して登録する
+fn create_session(state: &AppState) -> String {
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let now = std::time::Instant::now();
+    let mut sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+    sessions.retain(|_, exp| *exp > now);
+    sessions.insert(token.clone(), now + SESSION_TTL);
+    token
+}
+
+/// Cookie のトークンがサーバー側に登録済みかつ有効期限内かを判定する
+fn is_logged_in(state: &AppState, jar: &CookieJar) -> bool {
+    let Some(cookie) = jar.get(SESSION_COOKIE) else {
+        return false;
+    };
+    let sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+    sessions
+        .get(cookie.value())
+        .map(|exp| *exp > std::time::Instant::now())
         .unwrap_or(false)
 }
 
-async fn logout(jar: CookieJar) -> impl IntoResponse {
-    let jar = jar.remove(Cookie::from("wgwm_session"));
+/// 長さが同じなら内容によらず処理時間が一定になる比較
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+async fn logout(State(state): State<Arc<AppState>>, jar: CookieJar) -> impl IntoResponse {
+    if let Some(cookie) = jar.get(SESSION_COOKIE) {
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(cookie.value());
+    }
+    let jar = jar.remove(Cookie::build(SESSION_COOKIE).path("/"));
     (jar, axum::response::Redirect::to("/login"))
 }
 
 async fn acl_page(State(state): State<Arc<AppState>>, jar: CookieJar) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return axum::response::Redirect::to("/login").into_response();
     }
     match templates::render_acl(&state.templates) {
@@ -249,7 +295,7 @@ async fn acl_page(State(state): State<Arc<AppState>>, jar: CookieJar) -> impl In
 }
 
 async fn peers_page(State(state): State<Arc<AppState>>, jar: CookieJar) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return axum::response::Redirect::to("/login").into_response();
     }
     match templates::render_peers(&state.templates) {
@@ -259,7 +305,7 @@ async fn peers_page(State(state): State<Arc<AppState>>, jar: CookieJar) -> impl 
 }
 
 async fn settings_page(State(state): State<Arc<AppState>>, jar: CookieJar) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return axum::response::Redirect::to("/login").into_response();
     }
     match templates::render_settings(&state.templates) {
@@ -269,7 +315,7 @@ async fn settings_page(State(state): State<Arc<AppState>>, jar: CookieJar) -> im
 }
 
 async fn docs_list_page(State(state): State<Arc<AppState>>, jar: CookieJar) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return axum::response::Redirect::to("/login").into_response();
     }
     let entries = list_docs_entries();
@@ -284,7 +330,7 @@ async fn docs_view_page(
     jar: CookieJar,
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return axum::response::Redirect::to("/login").into_response();
     }
     let path = match safe_doc_path(&name) {
@@ -375,7 +421,7 @@ fn list_docs_entries() -> serde_json::Value {
 // --------------------------
 
 async fn api_server_public_key(State(state): State<Arc<AppState>>, jar: CookieJar) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let settings = state.settings.read().await.clone();
@@ -402,7 +448,7 @@ async fn api_server_public_key(State(state): State<Arc<AppState>>, jar: CookieJa
 }
 
 async fn api_server_peer_stats(State(state): State<Arc<AppState>>, jar: CookieJar) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let settings = state.settings.read().await.clone();
@@ -455,7 +501,7 @@ async fn api_server_wg_update(
     State(state): State<Arc<AppState>>,
     jar: CookieJar,
 ) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let settings = state.settings.read().await.clone();
@@ -474,8 +520,8 @@ async fn api_server_wg_update(
     }
 }
 
-async fn api_server_wg_version(jar: CookieJar) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+async fn api_server_wg_version(State(state): State<Arc<AppState>>, jar: CookieJar) -> impl IntoResponse {
+    if !is_logged_in(&state, &jar) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let current_raw = wg_local::get_wg_version();
@@ -512,7 +558,7 @@ struct PeerDto {
 }
 
 async fn api_peers_list(State(state): State<Arc<AppState>>, jar: CookieJar) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match state.db.list_peers() {
@@ -546,7 +592,7 @@ async fn api_peers_create(
     jar: CookieJar,
     Json(req): Json<CreatePeerReq>,
 ) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let settings = state.settings.read().await.clone();
@@ -615,7 +661,7 @@ async fn api_peers_update(
     axum::extract::Path(id): axum::extract::Path<i64>,
     Json(req): Json<UpdatePeerReq>,
 ) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
@@ -682,7 +728,7 @@ async fn api_peers_delete(
     jar: CookieJar,
     axum::extract::Path(id): axum::extract::Path<i64>,
 ) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let settings = state.settings.read().await.clone();
@@ -713,7 +759,7 @@ async fn api_peers_conf_download(
     axum::extract::Path(id): axum::extract::Path<i64>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let settings = state.settings.read().await.clone();
@@ -744,7 +790,7 @@ async fn api_peers_qr(
     axum::extract::Path(id): axum::extract::Path<i64>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let settings = state.settings.read().await.clone();
@@ -767,7 +813,7 @@ async fn api_peers_qr(
 }
 
 async fn api_settings_get(State(state): State<Arc<AppState>>, jar: CookieJar) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let path = std::env::var("CONFIG_PATH")
@@ -792,7 +838,7 @@ async fn api_settings_put(
     jar: CookieJar,
     Json(mut body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let path = std::env::var("CONFIG_PATH")
@@ -914,7 +960,7 @@ async fn api_peers_traffic(
     axum::extract::Path(id): axum::extract::Path<i64>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let limit = q.get("limit").and_then(|v| v.parse::<i64>().ok()).unwrap_or(48);
@@ -938,7 +984,7 @@ async fn api_acl_list(
     jar: CookieJar,
     axum::extract::Path(id): axum::extract::Path<i64>,
 ) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match state.db.list_acl_rules(id) {
@@ -982,29 +1028,15 @@ async fn api_acl_create(
     axum::extract::Path(peer_id): axum::extract::Path<i64>,
     Json(req): Json<CreateAclRuleReq>,
 ) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    // バリデーション
-    if req.action != "allow" && req.action != "deny" {
-        return (StatusCode::BAD_REQUEST, "action は 'allow' または 'deny' のみ有効です").into_response();
-    }
-    if req.target_cidr.trim().is_empty() {
+    let mut req = req;
+    req.target_cidr = req.target_cidr.trim().to_string();
+    req.port_range = req.port_range.trim().to_string();
+    req.description = req.description.trim().to_string();
+    if req.target_cidr.is_empty() {
         return (StatusCode::BAD_REQUEST, "target_cidr は必須です").into_response();
-    }
-    // 簡易 CIDR バリデーション
-    if req.target_cidr.parse::<ipnet::IpNet>().is_err()
-        && req.target_cidr.parse::<std::net::IpAddr>().is_err()
-    {
-        return (StatusCode::BAD_REQUEST, "target_cidr が不正な IP/CIDR 形式です").into_response();
-    }
-    // protocol バリデーション
-    if !matches!(req.protocol.as_str(), "any" | "tcp" | "udp" | "icmp") {
-        return (StatusCode::BAD_REQUEST, "protocol は 'any' / 'tcp' / 'udp' / 'icmp' のみ有効です").into_response();
-    }
-    // port_range バリデーション（tcp/udp のみ有効）
-    if !req.port_range.trim().is_empty() && !matches!(req.protocol.as_str(), "tcp" | "udp") {
-        return (StatusCode::BAD_REQUEST, "port_range は tcp / udp のみ指定可能です").into_response();
     }
 
     let peer = match state.db.get_peer(peer_id) {
@@ -1012,6 +1044,19 @@ async fn api_acl_create(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
+
+    // worker と同じ検証を DB 保存前に行う（nft 構文の注入を防ぐ。worker 側でも再検証する）
+    let candidate = wg_common::worker_protocol::AclRule {
+        action: req.action.clone(),
+        target_cidr: req.target_cidr.clone(),
+        protocol: req.protocol.clone(),
+        port_range: req.port_range.clone(),
+        priority: req.priority,
+        description: req.description.clone(),
+    };
+    if let Err(e) = wg_common::worker_protocol::validate_acl_rule(&peer.allocated_ip, &candidate) {
+        return (StatusCode::BAD_REQUEST, e).into_response();
+    }
 
     // DB に保存
     let rule = match state.db.create_acl_rule(
@@ -1056,7 +1101,7 @@ async fn api_acl_delete(
     jar: CookieJar,
     axum::extract::Path((peer_id, rule_id)): axum::extract::Path<(i64, i64)>,
 ) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let peer = match state.db.get_peer(peer_id) {
@@ -1089,7 +1134,7 @@ async fn api_acl_delete(
 }
 
 async fn api_backup_download(State(state): State<Arc<AppState>>, jar: CookieJar) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let db_path = state.db.path().to_path_buf();
@@ -1120,7 +1165,7 @@ async fn api_backup_restore(
     jar: CookieJar,
     body: Bytes,
 ) -> impl IntoResponse {
-    if !is_logged_in(&jar) {
+    if !is_logged_in(&state, &jar) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if body.is_empty() {
