@@ -1,9 +1,9 @@
 [Unit]
 Description=WireGuard Web Manager - Privileged Worker
 Documentation=https://github.com/tm-io/WireGuard_WebManager
-After=network.target
-# wg0 インターフェースが存在する環境では起動順序を保証できる
-# After=sys-subsystem-net-devices-wg0.device
+# wg0 を wg-quick で作成している場合、その後に起動してピア復元の取りこぼしを防ぐ
+# （ユニットが存在しない環境では無視される。インターフェース名が異なる場合は書き換える）
+After=network.target wg-quick@wg0.service
 
 [Service]
 Type=simple

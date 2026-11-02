@@ -8,7 +8,9 @@
 #   sudo systemctl enable --now wg-manager-worker
 [Unit]
 Description=WireGuard Web Manager Worker (Rust - root)
-After=network.target
+# wg0 を wg-quick で作成している場合、その後に起動してピア復元の取りこぼしを防ぐ
+# （ユニットが存在しない環境では無視される。インターフェース名が異なる場合は書き換える）
+After=network.target wg-quick@wg0.service
 
 [Service]
 Type=simple

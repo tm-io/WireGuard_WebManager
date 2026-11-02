@@ -102,6 +102,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // 起動時に DB の全アクティブピアと ACL を wg-worker 経由で再適用
     // （wg-worker / OS 再起動でカーネル側の peer 設定・nftables は失われるが、DB には残るため）
     // 起動時は wg0 に手動で追加されたピアを消さないよう prune しない
+    // OS 起動直後は wg-quick による wg0 作成より先に走ることがあるため、
+    // wg-worker 未起動・インターフェース未作成の間はリトライする
     {
         let s = state.clone();
         let settings = settings.clone();
@@ -109,10 +111,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             if settings.paths.wg_worker_socket.trim().is_empty() {
                 return;
             }
-            match resync_peers_to_wg(&settings, &s.db, false) {
-                Ok(r) if r.errors.is_empty() => tracing::info!("起動時ピアリストア完了 ({} 件)", r.applied),
-                Ok(r) => tracing::warn!("起動時ピアリストアで一部失敗しました: {:?}", r.errors),
-                Err(e) => tracing::warn!("起動時ピアリストア失敗: {}", e),
+            const MAX_ATTEMPTS: u32 = 24;
+            const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+            for attempt in 1..=MAX_ATTEMPTS {
+                let result = resync_peers_to_wg(&settings, &s.db, false);
+                let retry = attempt < MAX_ATTEMPTS
+                    && match &result {
+                        Ok(r) => r.errors.iter().any(|e| is_wg_not_ready_error(e)),
+                        Err(e) => is_wg_not_ready_error(e),
+                    };
+                if retry {
+                    tracing::info!(
+                        "起動時ピアリストア: {} が未準備のため {}秒後に再試行します ({}/{})",
+                        settings.wireguard.interface,
+                        RETRY_INTERVAL.as_secs(),
+                        attempt,
+                        MAX_ATTEMPTS
+                    );
+                    std::thread::sleep(RETRY_INTERVAL);
+                    continue;
+                }
+                match result {
+                    Ok(r) if r.errors.is_empty() => tracing::info!("起動時ピアリストア完了 ({} 件)", r.applied),
+                    Ok(r) => tracing::warn!("起動時ピアリストアで一部失敗しました: {:?}", r.errors),
+                    Err(e) => tracing::warn!("起動時ピアリストア失敗: {}", e),
+                }
+                break;
             }
             match reload_acl_from_db(&settings, &s.db, false) {
                 Ok(0) => {}
@@ -1233,6 +1257,11 @@ fn resync_peers_to_wg(settings: &Settings, db: &db::Database, prune: bool) -> Re
         }
     }
     Ok(report)
+}
+
+/// wg-worker 未起動や WireGuard インターフェース未作成など、待てば解消する起動直後のエラーか判定する。
+fn is_wg_not_ready_error(err: &str) -> bool {
+    err.contains("No such device") || err.contains("Worker 接続失敗")
 }
 
 /// DB の全 ACL を nftables へ再適用する（ブロッキング）。適用したピア数を返す。
